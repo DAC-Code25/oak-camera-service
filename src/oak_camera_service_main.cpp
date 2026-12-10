@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -28,6 +29,7 @@ struct ClientConnection {
     std::mutex mutex;
     int fd = -1;
     std::atomic<bool> done{false};
+    bool checkpoint = false;
     std::thread worker;
 };
 
@@ -182,7 +184,7 @@ void handleDepth(int fd, OakCameraDevice& camera, const OakCameraConfig& config,
     }
 }
 
-void handleClient(int fd, OakCameraDevice& camera, const OakCameraConfig& config) {
+void handleClient(int fd, OakCameraDevice& camera, const OakCameraConfig& config, bool checkpoint) {
     try {
     std::string requestBuffer;
     char chunk[4096]; std::size_t end;
@@ -194,6 +196,7 @@ void handleClient(int fd, OakCameraDevice& camera, const OakCameraConfig& config
     }
     if(end > 8192) throw std::invalid_argument("HTTP header too large");
     auto request = parseRequestLine(requestBuffer);
+    std::optional<std::chrono::steady_clock::time_point> checkpointDeadline;
     std::size_t length = 0; bool hasLength = false;
     std::istringstream headers(requestBuffer.substr(0,end)); std::string line; std::getline(headers,line);
     while(std::getline(headers,line)) {
@@ -201,6 +204,23 @@ void handleClient(int fd, OakCameraDevice& camera, const OakCameraConfig& config
         auto name = line.substr(0,colon);
         std::transform(name.begin(),name.end(),name.begin(),[](unsigned char c){return std::tolower(c);});
         if(name == "transfer-encoding") throw std::invalid_argument("chunked HTTP bodies are not supported");
+        if (name == "x-tenco-checkpoint-deadline-ms") {
+            if (!checkpoint || checkpointDeadline)
+                throw std::invalid_argument("checkpoint deadline requires the local checkpoint listener");
+            const auto first = line.find_first_not_of(" \t", colon + 1);
+            const auto last = line.find_last_not_of(" \t\r");
+            const auto value = first == std::string::npos || first > last ? "" : line.substr(first, last - first + 1);
+            using namespace std::chrono;
+            if (value.empty() || value.size() > 14 || value.find_first_not_of("0123456789") != std::string::npos)
+                throw std::invalid_argument("invalid checkpoint deadline");
+            const auto timestamp = std::stoll(value);
+            const auto now = steady_clock::now();
+            const auto nowMs = duration_cast<milliseconds>(now.time_since_epoch()).count();
+            if (timestamp > nowMs + 3600000)
+                throw std::invalid_argument("invalid checkpoint deadline");
+            checkpointDeadline = steady_clock::time_point(
+                duration_cast<steady_clock::duration>(milliseconds(timestamp)));
+        }
         if(name == "content-length") {
             if(hasLength) throw std::invalid_argument("duplicate Content-Length");
             auto value = line.substr(colon+1); value.erase(0,value.find_first_not_of(" \t"));
@@ -211,6 +231,8 @@ void handleClient(int fd, OakCameraDevice& camera, const OakCameraConfig& config
             if(length > 16384) throw std::invalid_argument("HTTP body exceeds 16 KiB");
         }
     }
+    if (checkpoint && (!checkpointDeadline || request.method != "POST" || request.path != "/camera/photo" || length))
+        throw std::invalid_argument("checkpoint listener requires an empty photo POST with a deadline");
     while(requestBuffer.size()-end-4 < length) {
         const auto n = ::recv(fd,chunk,std::min(sizeof(chunk),length-(requestBuffer.size()-end-4)),0);
         if(n <= 0) throw std::invalid_argument("incomplete HTTP body");
@@ -240,9 +262,18 @@ void handleClient(int fd, OakCameraDevice& camera, const OakCameraConfig& config
         const bool pending = result["applyState"] == "pending";
         sendTextResponse(fd,pending?202:200,pending?"Accepted":"OK","application/json",oakJsonText(result));
     } else if(request.method == "POST" && request.path == "/camera/photo") {
-        const auto status = camera.savePhoto();
+        const auto status = camera.savePhoto(checkpointDeadline, [fd] {
+            char byte;
+            const auto peek = ::recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+            return !gRunning.load() || peek == 0 || (peek < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+        });
         std::clog << "拍照请求" << (status.success ? "完成" : "失败") << (status.success ? "" : ": "+status.message) << std::endl;
-        sendTextResponse(fd, status.success ? 200 : 500, status.success ? "OK" : "Internal Server Error", "application/json", makeJsonResponse(camera, status));
+        const bool timedOut = checkpointDeadline && !status.success &&
+            (status.message == "checkpoint photo deadline expired" ||
+             status.message == "timed out waiting for a new native photo frame");
+        sendTextResponse(fd, status.success ? 200 : timedOut ? 504 : 500,
+                         status.success ? "OK" : timedOut ? "Gateway Timeout" : "Internal Server Error",
+                         "application/json", makeJsonResponse(camera, status));
     } else if(request.method == "POST" && request.path == "/camera/record/start") {
         const auto status = camera.startRecording();
         std::clog << "开始录像请求" << (status.success ? "完成" : "失败") << (status.success ? "" : ": "+status.message) << std::endl;
@@ -297,6 +328,8 @@ OakCameraConfig parseConfig(int argc, char** argv) {
             config.bindAddress = requireValue(arg);
         } else if(arg == "--port") {
             config.port = integer(arg);
+        } else if(arg == "--checkpoint-port") {
+            config.checkpointPort = integer(arg);
         } else if(arg == "--snapshot-dir") {
             config.snapshotDir = requireValue(arg);
         } else if(arg == "--recording-dir") {
@@ -351,7 +384,7 @@ OakCameraConfig parseConfig(int argc, char** argv) {
             std::cout << "Preview lossless entropy optimization: enabled; use --disable-preview-jpeg-optimization to disable.\n";
             std::cout << "Media settings: [--settings-file FILE] [--sensor-fps FPS] [--record-width W] [--record-height H] [--record-fps FPS] [--photo-fps FPS]. Runtime: GET /camera/capabilities, GET/PUT /camera/settings.\n";
             std::cout << "Stereo depth: [--disable-depth] [--depth-fps 1..15] [--depth-jpeg-quality 1..90] [--depth-visual-min-mm 300] [--depth-visual-max-mm 10000]. Runtime: GET /camera/depth/status, /image.png (uint16 mm), /image.jpg, /stream.mjpeg.\n";
-            std::cout << "Usage: oak_camera_service [--bind ADDR] [--port PORT] [--snapshot-dir DIR] [--recording-dir DIR] [--width W] [--height H] [--fps FPS] [--jpeg-quality N] [--capture-jpeg-quality N] [--recording-crf N] [--disable-low-latency-profile] [--frame-freshness-ms N] [--no-frame-timeout-ms N] [--reconnect-interval-ms N] [--reconnect-max-interval-ms N]\n";
+            std::cout << "Usage: oak_camera_service [--bind ADDR] [--port PORT] [--checkpoint-port LOOPBACK_PORT] [--snapshot-dir DIR] [--recording-dir DIR] [--width W] [--height H] [--fps FPS] [--jpeg-quality N] [--capture-jpeg-quality N] [--recording-crf N] [--disable-low-latency-profile] [--frame-freshness-ms N] [--no-frame-timeout-ms N] [--reconnect-interval-ms N] [--reconnect-max-interval-ms N]\n";
             std::exit(0);
         } else {
             throw std::runtime_error("Unknown argument: " + arg);
@@ -369,8 +402,8 @@ OakCameraConfig parseConfig(int argc, char** argv) {
     return config;
 }
 
-int makeServerSocket(const OakCameraConfig& config) {
-    const int serverFd = ::socket(AF_INET, SOCK_STREAM, 0);
+int makeServerSocket(const std::string& bindAddress, int port, int backlog) {
+    const int serverFd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     if(serverFd < 0) {
         throw std::runtime_error("socket() failed");
     }
@@ -385,10 +418,10 @@ int makeServerSocket(const OakCameraConfig& config) {
 
     sockaddr_in address{};
     address.sin_family = AF_INET;
-    address.sin_port = htons(static_cast<uint16_t>(config.port));
-    if(::inet_pton(AF_INET, config.bindAddress.c_str(), &address.sin_addr) != 1) {
+    address.sin_port = htons(static_cast<uint16_t>(port));
+    if(::inet_pton(AF_INET, bindAddress.c_str(), &address.sin_addr) != 1) {
         ::close(serverFd);
-        throw std::runtime_error("invalid bind address: " + config.bindAddress);
+        throw std::runtime_error("invalid bind address: " + bindAddress);
     }
 
     if(::bind(serverFd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
@@ -397,7 +430,7 @@ int makeServerSocket(const OakCameraConfig& config) {
         throw std::runtime_error("bind() failed: " + err);
     }
 
-    if(::listen(serverFd, 16) != 0) {
+    if(::listen(serverFd, backlog) != 0) {
         const auto err = std::string(std::strerror(errno));
         ::close(serverFd);
         throw std::runtime_error("listen() failed: " + err);
@@ -417,23 +450,36 @@ int main(int argc, char** argv) {
         std::signal(SIGPIPE, SIG_IGN);
 
         // Acquire the port before opening the camera, so duplicates do not steal it.
-        const int serverFd = makeServerSocket(config);
         OakCameraDevice camera(config);
-        try { camera.start(); }
-        catch(...) { ::close(serverFd); throw; }
+        pollfd listeners[] = {{-1, POLLIN, 0}, {-1, POLLIN, 0}};
+        try {
+            listeners[0].fd = makeServerSocket(config.bindAddress, config.port, 16);
+            if (config.checkpointPort)
+                listeners[1].fd = makeServerSocket("127.0.0.1", config.checkpointPort, 2);
+            camera.start();
+        } catch(...) {
+            for (const auto& listener : listeners) if (listener.fd >= 0) ::close(listener.fd);
+            throw;
+        }
         std::vector<std::unique_ptr<ClientConnection>> clients;
         std::cout << "相机服务已启动，监听 " << config.bindAddress << ':' << config.port << std::endl;
 
         while(gRunning.load()) {
+            const int ready = ::poll(listeners, 2, 200);
+            if (ready < 0 && errno != EINTR) {
+                std::cerr << "相机监听失败: " << std::strerror(errno) << std::endl;
+                break;
+            }
+            if (ready <= 0 || !gRunning.load()) continue;
             for(auto it = clients.begin(); it != clients.end();) {
                 if((*it)->done.load()) {
                     (*it)->worker.join();
                     it = clients.erase(it);
                 } else ++it;
             }
-            sockaddr_in clientAddr{};
-            socklen_t clientLen = sizeof(clientAddr);
-            const int clientFd = ::accept(serverFd, reinterpret_cast<sockaddr*>(&clientAddr), &clientLen);
+            const bool checkpoint = listeners[1].revents & POLLIN;
+            if (!checkpoint && !(listeners[0].revents & POLLIN)) continue;
+            const int clientFd = ::accept(listeners[checkpoint ? 1 : 0].fd, nullptr, nullptr);
             if(clientFd < 0) {
                 if(errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                     continue;
@@ -447,19 +493,25 @@ int main(int argc, char** argv) {
             clientTimeout.tv_sec = 2;
             ::setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &clientTimeout, sizeof(clientTimeout));
             ::setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &clientTimeout, sizeof(clientTimeout));
-            if(clients.size() >= 16) {
-                sendTextResponse(clientFd, 503, "Service Unavailable", "application/json",
-                                 "{\"success\":false,\"message\":\"too many camera clients\"}");
+            const auto connections = std::count_if(clients.begin(), clients.end(),
+                [checkpoint](const auto& client) { return client->checkpoint == checkpoint; });
+            if (connections >= (checkpoint ? 2 : 16)) {
+                // Do not let a rejected peer block admission of the next local request.
+                const char busy[] = "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n"
+                    "Content-Type: application/json\r\nContent-Length: 53\r\n\r\n"
+                    "{\"success\":false,\"message\":\"too many camera clients\"}";
+                ::send(clientFd, busy, sizeof(busy) - 1, MSG_NOSIGNAL | MSG_DONTWAIT);
                 ::close(clientFd);
                 continue;
             }
             auto connection = std::make_unique<ClientConnection>();
             connection->fd = clientFd;
+            connection->checkpoint = checkpoint;
             auto* current = connection.get();
             clients.push_back(std::move(connection));
             try {
                 current->worker = std::thread([current, &camera, &config] {
-                    try { handleClient(current->fd, camera, config); }
+                    try { handleClient(current->fd, camera, config, current->checkpoint); }
                     catch(const std::exception& e) {
                         std::cerr << "相机 HTTP 客户端异常: " << e.what() << std::endl;
                     }
@@ -480,7 +532,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        ::close(serverFd);
+        for (const auto& listener : listeners) if (listener.fd >= 0) ::close(listener.fd);
         for(const auto& client : clients) {
             std::lock_guard<std::mutex> lock(client->mutex);
             if(client->fd >= 0) ::shutdown(client->fd, SHUT_RDWR);

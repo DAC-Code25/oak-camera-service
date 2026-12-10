@@ -26,11 +26,14 @@ def wait_for(predicate, reason, timeout=4):
 with tempfile.TemporaryDirectory(prefix="oak-http-test-") as directory:
     state = Path(directory) / "state"
     state.write_text("missing")
-    with socket.socket() as port_probe:
+    with socket.socket() as port_probe, socket.socket() as checkpoint_probe:
         port_probe.bind(("127.0.0.1", 0))
         port = port_probe.getsockname()[1]
+        checkpoint_probe.bind(("127.0.0.1", 0))
+        checkpoint_port = checkpoint_probe.getsockname()[1]
     env = dict(os.environ, OAK_TEST_STATE_FILE=str(state))
     args = [sys.argv[1], "--bind", "127.0.0.1", "--port", str(port),
+            "--checkpoint-port", str(checkpoint_port),
             "--width", "48", "--height", "32", "--record-width", "96", "--record-height", "64",
             "--snapshot-dir", directory + "/photos", "--recording-dir", directory + "/records",
             "--frame-freshness-ms", "100", "--no-frame-timeout-ms", "200",
@@ -39,13 +42,18 @@ with tempfile.TemporaryDirectory(prefix="oak-http-test-") as directory:
     process = subprocess.Popen(args, env=env, stdout=log, stderr=log)
     sockets = []
 
-    def request(path, method="GET"):
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
-        connection.request(method, path)
+    def request(path, method="GET", headers=None, target=None):
+        connection = http.client.HTTPConnection("127.0.0.1", target or port, timeout=2)
+        connection.request(method, path, headers=headers or {})
         response = connection.getresponse()
         status, body = response.status, response.read()
         connection.close()
         return status, json.loads(body)
+
+    def checkpoint_photo(budget_ms):
+        return request("/camera/photo", "POST",
+                       {"X-Tenco-Checkpoint-Deadline-Ms": str(time.monotonic_ns() // 1_000_000 + budget_ms)},
+                       target=checkpoint_port)
 
     def status():
         return request("/camera/status")[1]
@@ -95,6 +103,8 @@ with tempfile.TemporaryDirectory(prefix="oak-http-test-") as directory:
         assert (info["width"], info["height"]) == (96, 64), "photo used preview dimensions"
         code, recording = request("/camera/record/start", "POST")
         assert code == 200 and recording["path"].endswith(".mp4")
+        code, concurrent_photo = checkpoint_photo(1500)
+        assert code == 200 and Path(concurrent_photo["path"]).is_file()
         time.sleep(0.3)
         code, stopped = request("/camera/record/stop", "POST")
         assert code == 200 and stopped["recordingFrames"] > 0 and not stopped["lastRecordingError"]
@@ -128,6 +138,21 @@ with tempfile.TemporaryDirectory(prefix="oak-http-test-") as directory:
                  "recording-only stall did not rebuild camera")
         state.write_text("healthy")
         wait_for(lambda: status()["cameraConnected"], "recording-only stall did not recover")
+        before = set(Path(directory, "photos").iterdir())
+        code, _ = checkpoint_photo(-100)
+        assert code == 504 and set(Path(directory, "photos").iterdir()) == before
+        # Hold all ordinary HTTP slots while the local navigation listener
+        # continues to accept checkpoint photos.
+        for _ in range(16):
+            sock = socket.create_connection(("127.0.0.1", port), timeout=2)
+            sock.sendall(b"GET /camera/status HTTP/1.1\r\n")
+            sockets.append(sock)
+        assert request("/camera/status")[0] == 503, "ordinary connection capacity was not exhausted"
+        code, priority_photo = checkpoint_photo(1500)
+        assert code == 200 and Path(priority_photo["path"]).is_file(), (code, priority_photo)
+        for sock in sockets:
+            sock.close()
+        sockets.clear()
         # Partial requests cannot block shutdown or create unbounded workers.
         for _ in range(18):
             sock = socket.create_connection(("127.0.0.1", port), timeout=2)
