@@ -103,7 +103,7 @@ Json::Value OakCameraDevice::updateSettings(const Json::Value& request) {
         if(k != "schemaVersion" && k != "expectedRevision" && k != "settings")
             throw std::invalid_argument("unknown request field: " + k);
     const auto next = oakSettingsFromJson(request["settings"]);
-    std::lock_guard<std::mutex> controlLock(controlMutex_);
+    std::lock_guard<OakCameraControlMutex> controlLock(controlMutex_);
     std::uint64_t revision;
     bool sameValue = false;
     OakMediaSettings fallback;
@@ -177,14 +177,31 @@ OakStatus OakCameraDevice::status() const {
     return currentStatusLocked();
 }
 
-OakStatus OakCameraDevice::savePhoto() {
-    std::lock_guard<std::mutex> controlLock(controlMutex_);
+OakStatus OakCameraDevice::savePhoto(std::optional<std::chrono::steady_clock::time_point> checkpointDeadline,
+                                    const std::function<bool()> &cancelled) {
+    const auto expired = [] {
+        OakStatus result;
+        result.success = false;
+        result.message = "checkpoint photo deadline expired";
+        return result;
+    };
+    const auto interrupted = [&] {
+        return checkpointDeadline && (std::chrono::steady_clock::now() >= *checkpointDeadline || cancelled());
+    };
+    if (checkpointDeadline) {
+        if (!controlMutex_.lockCheckpointUntil(*checkpointDeadline, cancelled))
+            return expired();
+    } else {
+        controlMutex_.lock();
+    }
+    std::lock_guard<OakCameraControlMutex> controlLock(controlMutex_, std::adopt_lock);
     std::shared_ptr<const std::vector<std::uint8_t>> native;
     OakCaptureInfo info;
     OakOutputSettings photo;
     std::filesystem::path outputPath;
     {
         std::unique_lock<std::mutex> lock(mutex_);
+        if (interrupted()) return expired();
         if(!hasFreshCaptureLocked() || applyState_ == "pending") {
             auto result = currentStatusLocked(); result.success = false;
             result.message = "camera not ready or settings pending"; return result;
@@ -192,13 +209,27 @@ OakStatus OakCameraDevice::savePhoto() {
         const auto requestedAt = std::chrono::steady_clock::now();
         const auto revision = activeRevision_;
         nativeDemand_ = true;
+        checkpointFramePending_ = checkpointDeadline.has_value();
         const auto timeout = std::chrono::milliseconds(std::min(config_.noFrameTimeoutMs + 250,
             static_cast<int>(freshness(config_.frameFreshnessMs, activeSettings_.photo.fps).count()) + 500));
-        frameCv_.wait_for(lock, timeout, [&] {
+        const auto frameDeadline = std::min(requestedAt + timeout,
+            checkpointDeadline.value_or(std::chrono::steady_clock::time_point::max()));
+        const auto frameAvailable = [&] {
             return !running_.load() || !cameraConnected_ || activeRevision_ != revision ||
                 (hasFreshNativeFrameLocked() && lastNativeFrameTime_ >= requestedAt);
-        });
+        };
+        if (checkpointDeadline) {
+            auto now = requestedAt;
+            while (!frameAvailable() && !interrupted() && now < frameDeadline) {
+                frameCv_.wait_until(lock, std::min(frameDeadline, now + std::chrono::milliseconds(25)));
+                now = std::chrono::steady_clock::now();
+            }
+        } else {
+            frameCv_.wait_until(lock, frameDeadline, frameAvailable);
+        }
         nativeDemand_ = false;
+        checkpointFramePending_ = false;
+        if (interrupted()) return expired();
         if(!hasFreshNativeFrameLocked() || activeRevision_ != revision || lastNativeFrameTime_ < requestedAt) {
             auto result = currentStatusLocked(); result.success = false;
             result.message = "timed out waiting for a new native photo frame"; return result;
@@ -226,8 +257,12 @@ OakStatus OakCameraDevice::savePhoto() {
         std::lock_guard<std::mutex> lock(mutex_);
         auto result = currentStatusLocked(); result.success = false; result.message = e.what(); return result;
     }
+    if (interrupted())
+        return expired();
     std::string error;
-    const auto fd = ::open(outputPath.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+    auto writePath = outputPath;
+    if (checkpointDeadline) writePath += ".part";
+    const auto fd = ::open(writePath.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
     if(fd < 0) error = std::strerror(errno);
     else {
         std::size_t written = 0;
@@ -239,7 +274,21 @@ OakStatus OakCameraDevice::savePhoto() {
         }
         if(error.empty() && ::fsync(fd) < 0) error = std::strerror(errno);
         if(::close(fd) < 0 && error.empty()) error = std::strerror(errno);
-        if(!error.empty()) std::filesystem::remove(outputPath);
+        bool abandoned = interrupted();
+        if (checkpointDeadline && error.empty() && !abandoned) {
+            if (::link(writePath.c_str(), outputPath.c_str()) < 0) {
+                error = std::strerror(errno);
+            } else if (interrupted()) {
+                abandoned = true;
+                std::error_code ignored;
+                std::filesystem::remove(outputPath, ignored);
+            }
+        }
+        if (checkpointDeadline || !error.empty()) {
+            std::error_code ignored;
+            std::filesystem::remove(writePath, ignored);
+        }
+        if (abandoned) return expired();
     }
     std::lock_guard<std::mutex> lock(mutex_);
     auto result = currentStatusLocked();
@@ -251,7 +300,7 @@ OakStatus OakCameraDevice::savePhoto() {
 }
 
 OakStatus OakCameraDevice::startRecording() {
-    std::lock_guard<std::mutex> controlLock(controlMutex_);
+    std::lock_guard<OakCameraControlMutex> controlLock(controlMutex_);
     std::filesystem::path outputPath;
     OakCaptureInfo info;
     OakOutputSettings recording;
@@ -308,7 +357,7 @@ OakStatus OakCameraDevice::startRecording() {
 }
 
 OakStatus OakCameraDevice::stopRecording() {
-    std::lock_guard<std::mutex> controlLock(controlMutex_);
+    std::lock_guard<OakCameraControlMutex> controlLock(controlMutex_);
     { std::lock_guard<std::mutex> lock(mutex_); recording_ = false; }
     const auto recorded = writer_.stop(); // Finalize outside the HTTP/status lock.
     std::lock_guard<std::mutex> lock(mutex_);
@@ -472,7 +521,7 @@ void OakCameraDevice::runCaptureLoop() {
                     }
                     const auto now = std::chrono::steady_clock::now();
                     depthDemand = config_.depthEnabled && now < depthDemandUntil_;
-                    rgbDemand = {!seenPreview || now < previewDemandUntil_, !seenNative || nativeDemand_,
+                    rgbDemand = {!seenPreview || (now < previewDemandUntil_ && !checkpointFramePending_), !seenNative || nativeDemand_,
                                  !seenRecording || recording_};
                 }
                 source->setDepthDemand(depthDemand);
@@ -603,7 +652,7 @@ void OakCameraDevice::runCaptureLoop() {
             cameraConnected_ = false; frameCv_.notify_all();
         }
         {
-            std::lock_guard<std::mutex> controlLock(controlMutex_);
+            std::lock_guard<OakCameraControlMutex> controlLock(controlMutex_);
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 cameraConnected_ = false;
@@ -672,7 +721,7 @@ void OakCameraDevice::clearFramesLocked() {
     latestJpeg_.clear();
     lastFrameTime_ = {};
     lastCaptureFrameTime_ = {}; previewDemandUntil_ = {};
-    nativeDemand_ = false; recordingDemandStarted_ = {};
+    nativeDemand_ = false; checkpointFramePending_ = false; recordingDemandStarted_ = {};
     latestDepth_.release(); lastDepthFrameTime_ = {}; depthDemandUntil_ = {};
 }
 
@@ -825,7 +874,8 @@ std::string oakStatusToJson(const OakStatus& status) {
 }
 
 void validateOakCameraConfig(const OakCameraConfig& c) {
-    if(c.port < 1 || c.port > 65535 || c.previewWidth < 16 || c.previewWidth > 4096 ||
+    if(c.port < 1 || c.port > 65535 || c.checkpointPort < 0 || c.checkpointPort > 65535 ||
+       c.port == c.checkpointPort || c.previewWidth < 16 || c.previewWidth > 4096 ||
        c.previewHeight < 16 || c.previewHeight > 4096 || !std::isfinite(c.previewFps) ||
        c.previewFps < 1 || c.previewFps > 60 || c.jpegQuality < 1 || c.jpegQuality > 100 ||
        c.captureJpegQuality < 1 || c.captureJpegQuality > 100 || c.recordingCrf < 0 || c.recordingCrf > 51 ||

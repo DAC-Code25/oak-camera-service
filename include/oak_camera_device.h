@@ -1,4 +1,5 @@
 #pragma once
+#include "oak_camera_control_mutex.h"
 
 #include "oak_capture_source.h"
 #include "oak_native_recorder.h"
@@ -19,6 +20,7 @@
 struct OakCameraConfig {
     std::string bindAddress = "0.0.0.0";
     int port = 18080;
+    int checkpointPort = 0;
     int previewWidth = 960;
     int previewHeight = 540;
     float previewFps = 15.0f;
@@ -102,7 +104,8 @@ class OakCameraDevice {
     void stop();
 
     OakStatus status() const;
-    OakStatus savePhoto();
+    OakStatus savePhoto(std::optional<std::chrono::steady_clock::time_point> checkpointDeadline = {},
+                        const std::function<bool()> &cancelled = [] { return false; });
     OakStatus startRecording();
     OakStatus stopRecording();
     Json::Value settings() const;
@@ -141,7 +144,7 @@ class OakCameraDevice {
     Json::Value settingsLocked() const;
 
     mutable std::mutex mutex_;
-    mutable std::mutex controlMutex_;
+    OakCameraControlMutex controlMutex_;
     mutable std::condition_variable frameCv_;
 
     std::atomic<bool> running_{false};
@@ -150,6 +153,7 @@ class OakCameraDevice {
     bool cameraConnected_ = false;
     bool recording_ = false;
     bool nativeDemand_ = false;
+    bool checkpointFramePending_ = false;
     std::string lastMessage_ = "not started";
     std::string deviceId_;
     std::string lastPhotoPath_;
